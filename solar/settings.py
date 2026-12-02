@@ -24,6 +24,11 @@ ALLOWED_HOSTS = [
 # API keys
 WEATHER_API_KEY = os.getenv('WEATHER_API_KEY')
 
+#OPEN API KEY
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "")
+
+
 INSTALLED_APPS = [
     'django.contrib.admin',
     'django.contrib.auth',
@@ -50,6 +55,8 @@ CORS_ALLOW_HEADERS = [
 CORS_ALLOW_CREDENTIALS = True
 CORS_ALLOWED_ORIGINS = [
     "https://solarfrontend.onrender.com",  # deployed frontend
+    "https://localhost",                  # Capacitor Android WebView
+    "capacitor://localhost",              # Capacitor iOS WebView
     "http://localhost:5173",              # local dev
     "http://localhost:5174",
 ]
@@ -146,6 +153,10 @@ REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
         'rest_framework_simplejwt.authentication.JWTAuthentication',
     ),
+    'DEFAULT_THROTTLE_RATES': {
+        'anon': '10/hour',
+        'user': '20/hour',
+    },
 }
 SIMPLE_JWT = {
     'ACCESS_TOKEN_LIFETIME': timedelta(minutes=60),
@@ -168,3 +179,13 @@ CELERY_RESULT_BACKEND = "redis://127.0.0.1:6379/0"
 
 
 STATICFILES_STORAGE = "whitenoise.storage.CompressedManifestStaticFilesStorage"
+
+# settings.py
+
+EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
+EMAIL_HOST = "smtp.gmail.com"          # or your provider (SendGrid, Mailgun, etc.)
+EMAIL_PORT = 587
+EMAIL_USE_TLS = True
+EMAIL_HOST_USER = "hritickkumar3138@gmail.com"   # your email address
+EMAIL_HOST_PASSWORD = "huhw dqve xbkh hytq" # Gmail App Password (not your real password)
+DEFAULT_FROM_EMAIL = EMAIL_HOST_USER

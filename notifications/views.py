@@ -4,10 +4,18 @@ from .models import Notification
 from .serializers import NotificationSerializer
 from rest_framework.response import Response
 from rest_framework.decorators import action
+from rest_framework.permissions import IsAuthenticated
+from django.db.models import Q
 
 class NotificationViewSet(ReadOnlyModelViewSet):
-    queryset = Notification.objects.order_by("-published_at")
     serializer_class = NotificationSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        # Personal device alerts stay private; official notices remain shared.
+        return Notification.objects.filter(
+            Q(user=self.request.user) | Q(user__isnull=True)
+        ).order_by("-published_at")
 
     @action(detail=True, methods=["post"])
     def mark_read(self, request, pk=None):

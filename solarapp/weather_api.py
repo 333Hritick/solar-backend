@@ -12,11 +12,13 @@ def get_forecast(city="Dehradun"):
     try:
         response = requests.get(url).json()
 
-        # Defensive checks
         if "list" not in response or len(response["list"]) < 9:
             return {"temp": 25, "humidity": 50, "clouds": 20, "sunlight": 80}
 
         next_day = response["list"][8]
+
+        # ✅ Debug log
+        print("Tomorrow forecast block:", next_day)
 
         return {
             "temp": next_day["main"]["temp"],
@@ -26,5 +28,4 @@ def get_forecast(city="Dehradun"):
         }
     except Exception as e:
         print("Weather API error:", e)
-        # Fallback values so frontend doesn’t break
         return {"temp": 25, "humidity": 50, "clouds": 20, "sunlight": 80}

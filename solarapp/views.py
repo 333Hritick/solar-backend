@@ -1,16 +1,17 @@
-from rest_framework.decorators import api_view, permission_classes
+from rest_framework.decorators import api_view, permission_classes, throttle_classes
 from rest_framework.response import Response
 from rest_framework import status
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import IsAuthenticated, AllowAny
+from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 
 from django.http import JsonResponse
 from django.contrib.auth import authenticate
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from rest_framework_simplejwt.tokens import RefreshToken
-from .models import QuoteRequest
+from .models import QuoteRequest, EnergyTransaction
 from .models import Profile
-from .serializers import QuoteRequestSerializer,EnergyOrderSerializer
+from .serializers import QuoteRequestSerializer,EnergyOrderSerializer,EnergyTransactionSerializer
 import requests
 import random
 from .weather_api import get_forecast
@@ -19,7 +20,15 @@ from .models import EnergyOrder, EnergyToken
 import threading
 import os,uuid
 from .models import Device, ProductionData
-from django.db import IntegrityError
+from .production_alerts import evaluate_production_alert
+from django.db import IntegrityError, transaction
+from django.db.models import Q
+from django.core.mail import send_mail
+from django.core.cache import cache
+import hashlib
+import logging
+import math
+
 
 
 TELEGRAM_BOT_TOKEN = "8084652463:AAGUVvnvNoNMQmEocqpROaFKqgHgP-C86ho"
@@ -27,6 +36,7 @@ TELEGRAM_CHAT_ID = "5698737028"
 
 
 User = get_user_model()
+logger = logging.getLogger(__name__)
 
 
 def send_telegram_async(message: str):
@@ -39,6 +49,28 @@ def send_telegram_async(message: str):
         print("Telegram Error:", e)
 
 
+def send_confirmation_email(to_email: str, name: str):
+    """Send confirmation email to user"""
+    subject = "MAC Solar - Consultation Request Received"
+    message = f"""
+    Hello {name},
+
+    ✅ Thank you for submitting your solar consultation request.
+    Our team will contact you within 24 hours.
+
+    - MAC Solar Team
+    """
+    try:
+        send_mail(
+            subject,
+            message,
+            settings.DEFAULT_FROM_EMAIL,
+            [to_email],
+            fail_silently=False,
+        )
+    except Exception as e:
+        print("Email Error:", e)
+
 @api_view(['POST'])
 def create_quote(request):
     serializer = QuoteRequestSerializer(data=request.data)
@@ -46,6 +78,7 @@ def create_quote(request):
     if serializer.is_valid():
         quote = serializer.save()
 
+        # Telegram message
         message = (
             f"📩 New Quote Request!\n\n"
             f"👤 Name: {quote.name}\n"
@@ -58,18 +91,19 @@ def create_quote(request):
             f"🕒 Submitted at: {quote.created_at.strftime('%Y-%m-%d %H:%M:%S')}"
         )
 
-        # 🚀 Send message in background (fast)
+        # 🚀 Send Telegram in background
         threading.Thread(target=send_telegram_async, args=(message,)).start()
 
-        # ⚡ Respond immediately (no waiting for Telegram)
+        # 📧 Send confirmation email to user
+        threading.Thread(target=send_confirmation_email, args=(quote.email, quote.name)).start()
+
+        # ⚡ Respond immediately
         return Response(
             {"message": "Quote request submitted successfully!"},
             status=status.HTTP_201_CREATED
         )
 
     return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-
 
 def home(request):
     return JsonResponse({"message": "Solar Backend API is running ✅"})
@@ -209,10 +243,16 @@ def register_device(request):
 def post_production(request):
     """ESP32 or simulator posts production data with token"""
     token = request.data.get("token")
-    production = request.data.get("production")
+    try:
+        production = float(request.data.get("production"))
+        if not math.isfinite(production) or production < 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return Response({"error": "Production must be a finite non-negative number."}, status=400)
     try:
         device = Device.objects.get(token=token)
-        ProductionData.objects.create(device=device, production=production)
+        reading = ProductionData.objects.create(device=device, production=production)
+        evaluate_production_alert(device, reading)
         return Response({"status": "ok", "production": production})
     except Device.DoesNotExist:
         return Response({"error": "Invalid device token"}, status=400)
@@ -253,6 +293,108 @@ def energypredict(request):
         "predicted_next_day": predicted_next_day
     })
 
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@throttle_classes([AnonRateThrottle, UserRateThrottle])
+def solar_roof_insights(request):
+    """Return normalized rooftop insights without exposing the Google API key."""
+    api_key = getattr(settings, "GOOGLE_MAPS_API_KEY", "")
+    if not api_key:
+        return Response({"available": False, "reason": "provider_not_configured"})
+
+    address = str(request.data.get("address", "")).strip()[:300]
+    latitude = request.data.get("latitude")
+    longitude = request.data.get("longitude")
+    try:
+        if latitude is None or longitude is None:
+            if not address:
+                return Response({"error": "Enter an address or provide location coordinates."}, status=status.HTTP_400_BAD_REQUEST)
+            geocode_response = requests.get(
+                "https://maps.googleapis.com/maps/api/geocode/json",
+                params={"address": address, "key": api_key}, timeout=12,
+            )
+            geocode_response.raise_for_status()
+            geocode = geocode_response.json()
+            if geocode.get("status") == "ZERO_RESULTS":
+                return Response({"available": False, "reason": "address_not_found"})
+            if geocode.get("status") != "OK" or not geocode.get("results"):
+                return Response({"available": False, "reason": "provider_unavailable"})
+            location = geocode["results"][0]["geometry"]["location"]
+            latitude, longitude = location["lat"], location["lng"]
+            address = geocode["results"][0].get("formatted_address", address)
+
+        latitude, longitude = float(latitude), float(longitude)
+        if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+            return Response({"error": "Coordinates are outside the valid range."}, status=status.HTTP_400_BAD_REQUEST)
+    except (TypeError, ValueError):
+        return Response({"error": "Enter valid latitude and longitude coordinates."}, status=status.HTTP_400_BAD_REQUEST)
+    except requests.RequestException:
+        logger.warning("Solar planner geocoding request failed")
+        return Response({"available": False, "reason": "provider_unavailable"})
+
+    cache_digest = hashlib.sha256(f"{latitude:.5f},{longitude:.5f}".encode()).hexdigest()
+    cache_key = f"solar-roof-insight:{cache_digest}"
+    cached = cache.get(cache_key)
+    if cached:
+        cached["location"]["address"] = address
+        return Response(cached)
+
+    try:
+        solar_response = requests.get(
+            "https://solar.googleapis.com/v1/buildingInsights:findClosest",
+            params={
+                "location.latitude": latitude,
+                "location.longitude": longitude,
+                "requiredQuality": "BASE",
+                "key": api_key,
+            }, timeout=15,
+        )
+        if solar_response.status_code == 404:
+            return Response({"available": False, "reason": "coverage_unavailable", "location": {"address": address}})
+        solar_response.raise_for_status()
+        payload = solar_response.json()
+    except requests.RequestException:
+        logger.warning("Solar API rooftop request failed")
+        return Response({"available": False, "reason": "provider_unavailable"})
+
+    solar = payload.get("solarPotential", {})
+    roof_segments = []
+    for segment in solar.get("roofSegmentStats", []):
+        stats = segment.get("stats", {})
+        quantiles = stats.get("sunshineQuantiles", [])
+        roof_segments.append({
+            "areaSquareMeters": stats.get("areaMeters2", 0),
+            "pitchDegrees": segment.get("pitchDegrees", 0),
+            "azimuthDegrees": segment.get("azimuthDegrees", 0),
+            "sunshineMedian": quantiles[len(quantiles) // 2] if quantiles else 0,
+        })
+
+    result = {
+        "available": True,
+        "location": {
+            "address": address,
+            "latitude": payload.get("center", {}).get("latitude", latitude),
+            "longitude": payload.get("center", {}).get("longitude", longitude),
+            "regionCode": payload.get("regionCode", ""),
+            "imageryQuality": payload.get("imageryQuality", ""),
+            "imageryDate": payload.get("imageryDate", {}),
+        },
+        "solarPotential": {
+            "maxArrayPanelsCount": solar.get("maxArrayPanelsCount", 0),
+            "panelCapacityWatts": solar.get("panelCapacityWatts", 0),
+            "maxArrayAreaSquareMeters": solar.get("maxArrayAreaMeters2", 0),
+            "maxSunshineHoursPerYear": solar.get("maxSunshineHoursPerYear", 0),
+            "roofSegments": roof_segments,
+            "configurations": [
+                {"panelsCount": config.get("panelsCount", 0), "yearlyEnergyKwh": config.get("yearlyEnergyDcKwh", 0)}
+                for config in solar.get("solarPanelConfigs", [])
+            ],
+        },
+    }
+    cache.set(cache_key, result, 60 * 60 * 24 * 7)
+    return Response(result)
+
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def create_order(request):
@@ -260,6 +402,14 @@ def create_order(request):
     amount = request.data.get("amount")
     price = request.data.get("price")
     order_type = request.data.get("order_type")
+
+    try:
+        amount = float(amount)
+        price = float(price)
+    except (TypeError, ValueError):
+        return Response({"error": "Amount and price must be valid numbers."}, status=status.HTTP_400_BAD_REQUEST)
+    if amount <= 0 or price <= 0 or order_type not in {"sell", "buy"}:
+        return Response({"error": "Choose a valid order type, amount, and price greater than zero."}, status=status.HTTP_400_BAD_REQUEST)
 
     order = EnergyOrder.objects.create(
         user=user,
@@ -274,7 +424,7 @@ def create_order(request):
 
 @api_view(['GET'])
 def get_offers(request):
-    offers = EnergyOrder.objects.filter(is_active=True)
+    offers = EnergyOrder.objects.filter(is_active=True, order_type="sell").select_related("user").order_by("price", "created_at")
     serializer = EnergyOrderSerializer(offers, many=True)
     return Response(serializer.data)
 
@@ -282,12 +432,43 @@ def get_offers(request):
 @permission_classes([IsAuthenticated])
 def execute_trade(request, order_id):
     try:
-        order = EnergyOrder.objects.get(id=order_id)
-        order.is_active = False
-        order.save()
-        return Response({"message": "Trade executed successfully"})
-    except EnergyOrder.DoesNotExist:
-        return Response({"error": "Order not found"}, status=404)
+        requested_amount = float(request.data.get("amount"))
+    except (TypeError, ValueError):
+        return Response({"error": "Enter a valid purchase amount."}, status=status.HTTP_400_BAD_REQUEST)
+    if requested_amount <= 0:
+        return Response({"error": "Purchase amount must be greater than zero."}, status=status.HTTP_400_BAD_REQUEST)
+
+    with transaction.atomic():
+        try:
+            order = EnergyOrder.objects.select_for_update().get(id=order_id, is_active=True, order_type="sell")
+        except EnergyOrder.DoesNotExist:
+            return Response({"error": "This offer is no longer available."}, status=status.HTTP_404_NOT_FOUND)
+        if order.user_id == request.user.id:
+            return Response({"error": "You cannot buy your own offer."}, status=status.HTTP_400_BAD_REQUEST)
+        if requested_amount > order.amount:
+            return Response({"error": "Purchase amount exceeds the available offer."}, status=status.HTTP_400_BAD_REQUEST)
+
+        trade = EnergyTransaction.objects.create(
+            order=order,
+            buyer=request.user,
+            seller=order.user,
+            amount=requested_amount,
+            price=order.price,
+            total=round(requested_amount * order.price, 2),
+        )
+        order.amount = round(order.amount - requested_amount, 6)
+        if order.amount <= 0.000001:
+            order.amount = 0
+            order.is_active = False
+        order.save(update_fields=["amount", "is_active"])
+    return Response({"message": "Trade recorded successfully.", "transaction": EnergyTransactionSerializer(trade, context={"request": request}).data}, status=status.HTTP_201_CREATED)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def get_transactions(request):
+    trades = EnergyTransaction.objects.filter(Q(buyer=request.user) | Q(seller=request.user)).select_related("buyer", "seller", "order")
+    return Response(EnergyTransactionSerializer(trades, many=True, context={"request": request}).data)
 
 
 

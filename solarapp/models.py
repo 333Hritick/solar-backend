@@ -52,6 +52,22 @@ class EnergyOrder(models.Model):
     def __str__(self):
         return f"{self.user.username} - {self.order_type} - {self.amount} kWh"
 
+
+class EnergyTransaction(models.Model):
+    order = models.ForeignKey(EnergyOrder, on_delete=models.PROTECT, related_name="transactions")
+    buyer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="energy_purchases")
+    seller = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="energy_sales")
+    amount = models.FloatField()
+    price = models.FloatField()
+    total = models.FloatField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"Trade #{self.pk}: {self.amount} kWh"
+
 class EnergyToken(models.Model):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     tokens = models.FloatField(default=0)
@@ -85,4 +101,17 @@ class ProductionData(models.Model):
 
     def __str__(self):
         return f"{self.device.name} - {self.production} kWh"
+
+
+class ProductionAlertState(models.Model):
+    """Tracks a sustained low-production event for one registered device."""
+    device = models.OneToOneField(Device, on_delete=models.CASCADE, related_name="production_alert_state")
+    baseline_production = models.FloatField(default=0)
+    low_readings = models.PositiveSmallIntegerField(default=0)
+    recovery_readings = models.PositiveSmallIntegerField(default=0)
+    is_active = models.BooleanField(default=False)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"Production alert state for {self.device.name}"
 
